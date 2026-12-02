@@ -4,6 +4,7 @@ import { sortPairs } from "./config.ts";
 import {
   COL_FROZEN,
   COL_INN,
+  COL_LICENSE_END,
   COL_MANAGER,
   COL_MANAGER_NAME,
   COL_PAID,
@@ -34,6 +35,8 @@ export interface PreparedRow {
   paid: 0 | 1;
   /** Why the row is frozen ("" when it takes part in the distribution). */
   frozen: string;
+  /** End of the paid license as a day number (days since 1970-01-01), null when unknown. */
+  licenseEnd: number | null;
   /** The row's cells with the manager columns and the tariff normalised. */
   cells: Cell[];
 }
@@ -87,6 +90,43 @@ export function tableFromSheet(sheet: readonly (readonly Cell[])[]): Table {
   return { columns, rows };
 }
 
+const DAY_MS = 86_400_000;
+
+/** A calendar date as a day number (days since 1970-01-01). */
+export function dayNumber(year: number, monthIndex: number, day: number): number {
+  return Math.round(Date.UTC(year, monthIndex, day) / DAY_MS);
+}
+
+/**
+ * A date cell of the export → day number, or null when it is empty or not a date.
+ * The export writes dates as text `ДД.ММ.ГГГГ`; a real Excel date (read as a UTC Date or as
+ * a serial number) and ISO `ГГГГ-ММ-ДД` are accepted too.
+ */
+export function parseDay(value: Cell | undefined): number | null {
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) return null;
+    return dayNumber(value.getUTCFullYear(), value.getUTCMonth(), value.getUTCDate());
+  }
+  if (typeof value === "number") {
+    // Excel serial date: day 25569 is 1970-01-01. Anything outside ~1955..2200 is not a date.
+    return value >= 20_000 && value <= 110_000 ? Math.floor(value) - 25_569 : null;
+  }
+  if (typeof value !== "string") return null;
+  const text = value.trim();
+  let match = /^(\d{1,2})\.(\d{1,2})\.(\d{4})(?:\D|$)/.exec(text);
+  if (match) return validDay(+match[3]!, +match[2]!, +match[1]!);
+  match = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:\D|$)/.exec(text);
+  if (match) return validDay(+match[1]!, +match[2]!, +match[3]!);
+  return null;
+}
+
+function validDay(year: number, month: number, day: number): number | null {
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (date.getUTCMonth() !== month - 1) return null; // 31.02 and the like
+  return dayNumber(year, month - 1, day);
+}
+
 /** (email, full name) pairs from the manager columns: one per email, ordered by email. */
 export function managersFromColumns(
   emails: Iterable<unknown>,
@@ -133,6 +173,7 @@ export function validateAndPrepare(table: Table): PreparedTable {
   const iTariff = table.columns.indexOf(COL_TARIFF);
   const iStatus = table.columns.indexOf(COL_STATUS);
   const iTermination = table.columns.indexOf(COL_TERMINATION);
+  const iLicenseEnd = table.columns.indexOf(COL_LICENSE_END);
 
   const rows: PreparedRow[] = table.rows.map((raw) => {
     const manager = normEmail(raw[iManager]);
@@ -153,7 +194,8 @@ export function validateAndPrepare(table: Table): PreparedTable {
     cells[iManager] = manager;
     cells[iName] = managerName;
     cells[iTariff] = tariff;
-    return { manager, managerName, tariff, paid: status === STATUS_PAID ? 1 : 0, frozen, cells };
+    const licenseEnd = iLicenseEnd >= 0 ? parseDay(raw[iLicenseEnd]) : null;
+    return { manager, managerName, tariff, paid: status === STATUS_PAID ? 1 : 0, frozen, licenseEnd, cells };
   });
 
   if (rows.some((row) => row.manager === "")) {

@@ -792,3 +792,24 @@ table.data tbody tr.attention td {
     overflow: auto;
   }
 }
+
+/* ---- hot-register threshold in the toolbar --------------------------------------------- */
+
+.inline-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+}
+
+.inline-field input[type="number"] {
+  width: 56px;
+  height: 32px;
+  padding: 0 8px;
+  font: inherit;
+  color: var(--text);
+  text-align: right;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}

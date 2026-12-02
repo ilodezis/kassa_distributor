@@ -17,8 +17,10 @@ import {
 import {
   BIG_CAP,
   COL_INN,
+  COL_LICENSE_END,
   COL_NEW_MANAGER,
   COL_NEW_MANAGER_NAME,
+  DEFAULT_HOT_DAYS,
   MAX_SWAP_PASSES,
   PERIOD_TOLERANCE,
   TOTAL_TOLERANCE,
@@ -31,9 +33,13 @@ import {
   type PreparedRow,
   type PreparedTable,
   type Table,
+  dayNumber,
   managersFromTable,
   validateAndPrepare,
 } from "./table.ts";
+
+/** Days left assumed for a register without a license end date: never hot, moves first. */
+const UNKNOWN_DAYS = 1e9;
 
 export type PerTariff = Record<Tariff, number>;
 export type Shares = Record<Tariff, number>;
@@ -260,6 +266,9 @@ function periodPenalty(actual: number, target: number): number {
  * converges and the spread of totals is zero. This is arithmetic, not optimisation.
  * The tariff only works as a tie-breaker here; stage 2 fixes the mix.
  *
+ * `seatOrder` is the order in which rows claim a seat on their current manager: an overloaded
+ * manager keeps the rows that come first and gives away the rest. Row order by default.
+ *
  * Returns the new manager of every row of `work` (same order).
  */
 export function exactTotalFill(
@@ -267,6 +276,7 @@ export function exactTotalFill(
   supportManagers: readonly string[],
   totalTargets: ReadonlyMap<string, number>,
   periodTargets: ReadonlyMap<string, PerTariff>,
+  seatOrder?: readonly number[],
 ): string[] {
   const assigned = work.map((row) => row.manager);
   const supportSet = new Set(supportManagers);
@@ -283,17 +293,19 @@ export function exactTotalFill(
   }
 
   // Minimum migrations: whoever already sits on a support manager and fits the target stays.
-  const pool: number[] = [];
-  for (let i = 0; i < work.length; i++) {
+  const seated = new Array<boolean>(work.length).fill(false);
+  for (const i of seatOrder ?? work.keys()) {
     if (locked[i]) continue;
     const current = assigned[i]!;
     if (counts.has(current) && required(counts.get(current)) < required(totalTargets.get(current))) {
       counts.set(current, required(counts.get(current)) + 1);
       required(perTariff.get(current))[work[i]!.tariff as Tariff] += 1;
-    } else {
-      pool.push(i);
+      seated[i] = true;
     }
   }
+  // The pool keeps row order whatever the seat order was.
+  const pool: number[] = [];
+  for (let i = 0; i < work.length; i++) if (!locked[i] && !seated[i]) pool.push(i);
 
   const byTariff: Record<Tariff, number[]> = { 1: [], 3: [], 12: [] };
   for (const i of pool) byTariff[work[i]!.tariff as Tariff].push(i);
@@ -352,6 +364,61 @@ export function tariffSwaps(
   supportManagers: readonly string[],
   periodTargets: ReadonlyMap<string, PerTariff>,
   maxPasses: number = MAX_SWAP_PASSES,
+  hot?: HotRows,
+): string[] {
+  if (hot === undefined) {
+    return runSwaps(work, assignedIn, supportManagers, periodTargets, maxPasses, {
+      eligible: () => true,
+      penalty: periodPenalty,
+    });
+  }
+
+  // Cheapest move first: a row that already left its manager costs nothing to move again,
+  // then the farthest license end. pop() takes from the end of a list.
+  const moveCost = (i: number, assigned: readonly string[]): number =>
+    assigned[i] !== work[i]!.manager ? -1e12 : -hot.daysLeft(i);
+  const order = (assigned: readonly string[]) => (a: number, b: number) =>
+    moveCost(b, assigned) - moveCost(a, assigned) || a - b;
+
+  // Phase 1: the full tariff polish, but a hot register still on its own manager stays put.
+  const phase1 = runSwaps(work, assignedIn, supportManagers, periodTargets, maxPasses, {
+    eligible: (i, assigned) => !(hot.isHot(i) && assigned[i] === work[i]!.manager),
+    penalty: periodPenalty,
+    order,
+  });
+  // Phase 2: hot registers move only to pull a tariff back inside the tolerance.
+  const tolerance = hot.tolerance;
+  return runSwaps(work, phase1, supportManagers, periodTargets, maxPasses, {
+    eligible: () => true,
+    penalty: (actual, target) => Math.max(0, Math.abs(actual - target) - tolerance) ** 2,
+    order,
+  });
+}
+
+/** What stage 2 needs to know about hot registers (see DEFAULT_HOT_DAYS). */
+export interface HotRows {
+  isHot(i: number): boolean;
+  /** Days left on the license of row `i`; a large number when unknown. */
+  daysLeft(i: number): number;
+  /** Phase 2 moves hot registers only while a tariff is further than this from its target. */
+  tolerance: number;
+}
+
+interface SwapRules {
+  /** Whether an unpaid row may take part in swaps (decided once, before the passes). */
+  eligible(i: number, assigned: readonly string[]): boolean;
+  penalty(actual: number, target: number): number;
+  /** Sorts each swap list; pop() takes the last element. Row order when absent. */
+  order?: (assigned: readonly string[]) => (a: number, b: number) => number;
+}
+
+function runSwaps(
+  work: readonly PreparedRow[],
+  assignedIn: readonly string[],
+  supportManagers: readonly string[],
+  periodTargets: ReadonlyMap<string, PerTariff>,
+  maxPasses: number,
+  rules: SwapRules,
 ): string[] {
   const assigned = assignedIn.slice();
   const supportSet = new Set(supportManagers);
@@ -365,11 +432,15 @@ export function tariffSwaps(
     if (!supportSet.has(manager)) continue;
     const tariff = work[i]!.tariff as Tariff;
     required(counts.get(manager))[tariff] += 1;
-    if (work[i]!.paid === 0) required(rows.get(manager))[tariff].push(i);
+    if (work[i]!.paid === 0 && rules.eligible(i, assigned)) required(rows.get(manager))[tariff].push(i);
+  }
+  if (rules.order !== undefined) {
+    const cmp = rules.order(assigned);
+    for (const byTariff of rows.values()) for (const tariff of VALID_TARIFFS) byTariff[tariff].sort(cmp);
   }
 
   const penalty = (manager: string, tariff: Tariff, delta = 0): number =>
-    periodPenalty(
+    rules.penalty(
       required(counts.get(manager))[tariff] + delta,
       required(periodTargets.get(manager))[tariff],
     );
@@ -547,8 +618,27 @@ function frozenChecks(frozen: readonly PreparedRow[], innIndex: number): string[
   return lines;
 }
 
+/** The threshold field → whole days in 0..365; empty or garbage falls back to the default. */
+export function parseHotDays(value: string | null): number {
+  if (value === null || value.trim() === "") return DEFAULT_HOT_DAYS;
+  const days = Number(value);
+  if (!Number.isFinite(days)) return DEFAULT_HOT_DAYS;
+  return Math.min(365, Math.max(0, Math.floor(days)));
+}
+
+export interface DistributeOptions {
+  /** Days to the license end below which a register is hot. 0 turns the rule off. */
+  hotDays?: number;
+  /** The day of the run; the days left are counted from it. Now by default. */
+  today?: Date;
+}
+
 /** Everything the app needs from a distribution run. */
-export function distribute(table: Table, config: ManagersConfigInput): DistributionResult {
+export function distribute(
+  table: Table,
+  config: ManagersConfigInput,
+  options: DistributeOptions = {},
+): DistributionResult {
   const prepared: PreparedTable = validateAndPrepare(table);
   const preparedAsTable: Table = {
     columns: prepared.columns,
@@ -585,10 +675,26 @@ export function distribute(table: Table, config: ManagersConfigInput): Distribut
   const shares = globalTariffShares(work);
   const periodTargets = computeTargetPeriods(totalTargets, shares);
 
+  // Hot registers: the license ends soon, the current manager is already on it.
+  const hotDays = Math.max(0, Math.floor(options.hotDays ?? DEFAULT_HOT_DAYS));
+  const now = options.today ?? new Date();
+  const today = dayNumber(now.getFullYear(), now.getMonth(), now.getDate());
+  const hasDates = work.some((row) => row.licenseEnd !== null);
+  const hotActive = hotDays > 0 && hasDates;
+  const daysLeft = work.map((row) => (row.licenseEnd === null ? null : row.licenseEnd - today));
+  const isHot = daysLeft.map((d) => hotActive && d !== null && d < hotDays);
+  const hot: HotRows | undefined = hotActive
+    ? { isHot: (i) => isHot[i]!, daysLeft: (i) => daysLeft[i] ?? UNKNOWN_DAYS, tolerance: PERIOD_TOLERANCE }
+    : undefined;
+  // The nearest license end claims its seat first, so the overloaded give away the farthest.
+  const seatOrder = hotActive
+    ? [...work.keys()].sort((a, b) => (daysLeft[a] ?? UNKNOWN_DAYS) - (daysLeft[b] ?? UNKNOWN_DAYS) || a - b)
+    : undefined;
+
   // Stage 1: hit the target exactly on the number of registers.
-  const filled = exactTotalFill(work, supportManagers, totalTargets, periodTargets);
+  const filled = exactTotalFill(work, supportManagers, totalTargets, periodTargets, seatOrder);
   // Stage 2: fix the tariff mix with swaps; the totals do not change.
-  const assigned = tariffSwaps(work, filled, supportManagers, periodTargets);
+  const assigned = tariffSwaps(work, filled, supportManagers, periodTargets, MAX_SWAP_PASSES, hot);
 
   const summary = buildSummary(work, assigned, supportManagers, capMap, totalTargets, periodTargets, nameMap);
 
@@ -607,6 +713,30 @@ export function distribute(table: Table, config: ManagersConfigInput): Distribut
   });
 
   const checks = buildChecks(work, assigned, summary, supportManagers, capMap);
+  if (prepared.columns.includes(COL_LICENSE_END)) {
+    if (hotDays === 0) {
+      checks.push("Правило горячих касс выключено (порог 0 дней)");
+    } else if (!hasDates) {
+      checks.push(`В колонке «${COL_LICENSE_END}» нет ни одной даты: правило горячих касс не применялось`);
+    } else {
+      let hotTotal = 0;
+      let hotMoved = 0;
+      let hotMovedBetweenSupport = 0;
+      work.forEach((row, i) => {
+        if (!isHot[i]) return;
+        hotTotal += 1;
+        if (assigned[i] === row.manager) return;
+        hotMoved += 1;
+        if (supportSet.has(row.manager)) hotMovedBetweenSupport += 1;
+      });
+      checks.push(
+        `Горячих касс (до конца лицензии меньше ${hotDays} дн.): ${hotTotal}, перенесено: ${hotMoved}` +
+          `, из них с support-менеджеров: ${hotMovedBetweenSupport}`,
+      );
+      const undated = work.filter((row) => row.licenseEnd === null).length;
+      if (undated > 0) checks.push(`  Без даты окончания лицензии (считаются не горячими): ${undated}`);
+    }
+  }
   checks.push(...frozenChecks(frozen, innIndex));
   const withoutEmail = getSupportWithoutEmail(managersConfig);
   if (withoutEmail.length > 0) {

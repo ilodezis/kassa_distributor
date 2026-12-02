@@ -11,7 +11,13 @@ import {
   serializeManagersConfig,
 } from "../core/config.ts";
 import { COL_MANAGER } from "../core/constants.ts";
-import { type DistributionResult, type MoveRow, type SummaryRow, distribute } from "../core/distribute.ts";
+import {
+  type DistributionResult,
+  type MoveRow,
+  type SummaryRow,
+  distribute,
+  parseHotDays,
+} from "../core/distribute.ts";
 import { type Table, managersFromTable } from "../core/table.ts";
 import { buildResultWorkbook, buildTransferWorkbook, parseTransferDate, readInputTable } from "../core/xlsx.ts";
 import type { Platform } from "../platform/types.ts";
@@ -103,6 +109,8 @@ function transferName(sourceName: string, date: string): string {
   return `${sourceName.replace(/\.xlsx$/i, "")}-переносы-${date}.xlsx`;
 }
 
+const HOT_DAYS_KEY = "kassa-distributor.hot-days";
+
 export interface AppHandle {
   /** Loads an already parsed export, as if it had been picked from disk. */
   loadTable(table: Table, name: string): Promise<void>;
@@ -128,6 +136,24 @@ export async function createApp(root: HTMLElement, platform: Platform): Promise<
   const setStatus = (text: string) => {
     statusLabel.textContent = text;
   };
+
+  // Hot-register threshold: a per-machine preference, remembered between launches.
+  let storedHotDays: string | null = null;
+  try {
+    storedHotDays = localStorage.getItem(HOT_DAYS_KEY);
+  } catch {
+    storedHotDays = null;
+  }
+  const hotDaysInput = h("input", {
+    type: "number",
+    id: "hot-days",
+    min: "0",
+    max: "365",
+    step: "1",
+    inputmode: "numeric",
+    value: String(parseHotDays(storedHotDays)),
+  });
+  const readHotDays = () => parseHotDays(hotDaysInput.value);
 
   // ---- config -------------------------------------------------------------------------------
 
@@ -293,7 +319,7 @@ export async function createApp(root: HTMLElement, platform: Platform): Promise<
       return;
     }
     try {
-      const result = distribute(table, config);
+      const result = distribute(table, config, { hotDays: readHotDays() });
       last = { result, sourceName: fileName ?? "result.xlsx" };
       resultSaved = false;
       renderResult(result);
@@ -382,6 +408,16 @@ export async function createApp(root: HTMLElement, platform: Platform): Promise<
     }),
   );
 
+  hotDaysInput.addEventListener("change", () => {
+    const days = readHotDays();
+    hotDaysInput.value = String(days);
+    try {
+      localStorage.setItem(HOT_DAYS_KEY, String(days));
+    } catch {
+      // Storage may be unavailable; the field still works for this session.
+    }
+  });
+
   const toolbar = h(
     "header",
     { class: "toolbar" },
@@ -390,6 +426,18 @@ export async function createApp(root: HTMLElement, platform: Platform): Promise<
       { class: "toolbar-actions" },
       h("button", { class: "btn", onclick: () => void loadExcel() }, "Загрузить Excel"),
       h("button", { class: "btn", onclick: mergeFromExcel }, "Подтянуть менеджеров из Excel"),
+      h(
+        "label",
+        {
+          class: "inline-field",
+          for: hotDaysInput.id,
+          title:
+            "Касса, у которой до конца оплаченной лицензии меньше стольких дней, по возможности остаётся на своём менеджере. 0 — правило выключено.",
+        },
+        h("span", {}, "Не трогать, если до конца лицензии <"),
+        hotDaysInput,
+        h("span", {}, "дн."),
+      ),
       h("button", { class: "btn btn-primary", onclick: run }, "Запустить распределение"),
       h("button", { class: "btn", onclick: () => void saveResult() }, "Сохранить результат"),
       h("button", { class: "btn", onclick: () => void saveTransfers() }, "Сохранить переносы"),

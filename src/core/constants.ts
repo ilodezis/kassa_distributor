@@ -6,6 +6,7 @@ export const COL_INN = "ИНН";
 export const COL_TARIFF = "Тариф";
 export const COL_STATUS = "Статус оплаты";
 export const COL_TERMINATION = "Дата расторжения";
+export const COL_LICENSE_END = "Дата окончания оплаченной лицензии";
 
 // Added to the result
 export const COL_NEW_MANAGER = "Почта нового менеджера";
@@ -31,6 +32,12 @@ export const PERIOD_TOLERANCE = 3;
 export const BIG_CAP = 10 ** 9;
 
 export const MAX_SWAP_PASSES = 200;
+
+// A register whose paid license ends in fewer days than this is "hot": its manager is most
+// likely already talking to the merchant. Hot registers keep their manager when they can:
+// the overloaded give away the farthest license ends first, and a hot register is swapped
+// for the tariff mix only to pull a tariff back inside PERIOD_TOLERANCE. 0 turns it off.
+export const DEFAULT_HOT_DAYS = 20;
 
 export const FROZEN_TERMINATED = "расторжена";
 export const FROZEN_CANCELLED = "расторжена (cancelled)";
