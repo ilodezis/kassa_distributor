@@ -1,6 +1,6 @@
 [package]
 name = "kassa-distributor"
-version = "3.1.0"
+version = "3.1.1"
 description = "Cash-register distribution tool"
 authors = ["ilodezis"]
 edition = "2024"
